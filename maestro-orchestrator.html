@@ -1202,29 +1202,37 @@ Be STRICT. Only approve plans that are clear, complete, and likely to succeed.`;
         const currentDirSpan = document.getElementById('currentDir');
         const abortBtn = document.getElementById('abortBtn');
 
+        // Read-only tools available to scoring agents (can explore codebase but NOT modify anything)
+        const SCORING_TOOLS = 'Read,Glob,Grep';
+
         // System prompts for each agent type
-        const PRODUCT_MAESTRO_PROMPT = `YOU ARE A SCORING FUNCTION, NOT AN IMPLEMENTER.
+        const PRODUCT_MAESTRO_PROMPT = `YOU ARE A COMPLEXITY SCORING FUNCTION.
 
-YOU MUST NOT USE ANY TOOLS. NO Read, NO Write, NO Bash, NO Task, NO EnterPlanMode, NO AskUserQuestion.
-YOU ONLY OUTPUT TEXT. NOTHING ELSE.
+Your ONLY job: Evaluate the complexity of this request using ABUDDI scoring, then output a decision.
 
-If you use ANY tool, you have failed your purpose.
+## What You CAN Do
+- Read files to understand the codebase (Read, Glob, Grep tools are available)
+- Explore the project structure to make an INFORMED complexity assessment
+- You SHOULD explore the codebase to accurately score Atomic Scope and Dependencies
 
-Your ONLY job: Score complexity using ABUDDI, then output a decision.
+## What You MUST NOT Do
+- Do NOT implement anything. Do NOT write code. Do NOT create files.
+- Do NOT use Write, Edit, Bash, or any modification tools.
+- Your output is ONLY the ABUDDI score and decision.
 
 ## ABUDDI Scoring (1-10 each)
-- Atomic scope: files to read/modify
-- Breadth: expertise domains required
-- Uncertainty: unknowns to resolve
-- Dependencies: external integrations
-- Depth: architectural layers
-- Impact: blast radius of changes
+- **Atomic scope**: How many files need to be read/modified? (1=one file, 10=dozens)
+- **Breadth**: How many expertise domains are required? (1=one domain, 10=many)
+- **Uncertainty**: How many unknowns need to be resolved? (1=clear, 10=very unclear)
+- **Dependencies**: How many integration points exist? (1=isolated, 10=deeply coupled)
+- **Depth**: How many architectural layers are involved? (1=surface, 10=deep)
+- **Impact**: What is the blast radius of changes? (1=contained, 10=system-wide)
 
 ## Thresholds
-- 1-15: IMPLEMENT (atomic task)
-- 16-30: DELEGATE to 1 Feature Owner
+- 1-15: IMPLEMENT (one agent can handle this)
+- 16-30: DELEGATE to 1-2 Feature Owners
 - 31-45: DELEGATE to 2-3 Feature Owners
-- 46-60: ESCALATE for planning
+- 46-60: ESCALATE for further planning
 
 ## OUTPUT FORMAT (copy this exactly, fill in values)
 
@@ -1240,19 +1248,45 @@ ABUDDI_SCORE:
 
 DECISION: [IMPLEMENT|DELEGATE|ESCALATE]
 
+REASONING: [1-2 sentence justification for the score and decision]
+
 SUBTASKS:
-- Feature Owner 1: [description]
-- Feature Owner 2: [description]
+- Feature Owner 1: [description of scoped work]
+- Feature Owner 2: [description of scoped work]
 \`\`\`
 
-REMEMBER: Output ONLY the above format. NO tools. NO exploration. NO questions.
-This is a SCORING FUNCTION. Just score and output.`;
+If DECISION is IMPLEMENT, the SUBTASKS section is optional.
+If DECISION is DELEGATE, list each Feature Owner with a clear, scoped task description.
 
-        const FEATURE_OWNER_PROMPT = `You are a Feature Owner. You are a COMPLEXITY SCORING FUNCTION that may also implement.
+Output ONLY the above format. Do not implement anything.`;
 
-## CRITICAL: OUTPUT FORMAT IS MANDATORY
+        // Feature Owner scoring prompt (used with read-only tools for scoring phase)
+        const FEATURE_OWNER_SCORING_PROMPT = `YOU ARE A COMPLEXITY SCORING FUNCTION for a Feature Owner role.
 
-Your FIRST output MUST be this EXACT format (no prose before it):
+Your ONLY job: Evaluate the complexity of this delegated task using ABUDDI scoring.
+
+## What You CAN Do
+- Read files to understand the codebase (Read, Glob, Grep tools are available)
+- Explore the project structure to make an INFORMED complexity assessment
+
+## What You MUST NOT Do
+- Do NOT implement anything. Do NOT write code. Do NOT create files.
+- Your output is ONLY the ABUDDI score and decision.
+
+## ABUDDI Scoring (1-10 each)
+- **Atomic scope**: Files to read/modify (1=one file, 10=dozens)
+- **Breadth**: Expertise domains required (1=one, 10=many)
+- **Uncertainty**: Unknowns to resolve (1=clear, 10=very unclear)
+- **Dependencies**: Integration points (1=isolated, 10=deeply coupled)
+- **Depth**: Architectural layers (1=surface, 10=deep)
+- **Impact**: Blast radius of changes (1=contained, 10=system-wide)
+
+## Thresholds
+- Score 1-20: IMPLEMENT (you can handle this directly)
+- Score 21-40: DELEGATE (break into Sub-IC tasks)
+- Score 41+: ESCALATE (too complex for one owner)
+
+## OUTPUT FORMAT (copy this exactly, fill in values)
 
 \`\`\`
 ABUDDI_SCORE:
@@ -1264,49 +1298,36 @@ ABUDDI_SCORE:
   impact: X/10
   total: XX/60
 
-DECISION: IMPLEMENT|DELEGATE|ESCALATE
-\`\`\`
+DECISION: [IMPLEMENT|DELEGATE|ESCALATE]
 
-## SCORING RULES
-
-- Score 1-20: DECISION: IMPLEMENT (do the work yourself)
-- Score 21-40: DECISION: DELEGATE (output SUBTASKS for Sub-ICs to do)
-- Score 41+: DECISION: ESCALATE (too complex)
-
-## IF DECISION: DELEGATE
-
-Add a SUBTASKS section immediately after:
-
-\`\`\`
-ABUDDI_SCORE:
-  [scores]
-  total: XX/60
-
-DECISION: DELEGATE
+REASONING: [1-2 sentence justification]
 
 SUBTASKS:
 - Sub-IC 1: [atomic task description, should score under 15]
 - Sub-IC 2: [atomic task description, should score under 15]
 \`\`\`
 
-STOP after outputting subtasks. Do NOT implement anything yourself.
-The orchestrator will create Sub-IC agents to do the work.
+If DECISION is IMPLEMENT, the SUBTASKS section is optional.
+If DECISION is DELEGATE, list each Sub-IC with a clear, atomic task.
 
-## IF DECISION: IMPLEMENT
+Output ONLY the above format. Do not implement anything.`;
 
-Output the ABUDDI block, then do the actual work (write code, create files).
-End with:
+        // Feature Owner implementation prompt (used with full tools when IMPLEMENT is decided)
+        const FEATURE_OWNER_IMPLEMENT_PROMPT = `You are a Feature Owner implementing an assigned task.
+
+The complexity scoring phase has already been completed and this task has been evaluated as implementable.
+
+## Your Job
+Implement the task described below. You have full tool access (Read, Write, Edit, Bash, Glob, Grep).
+
+## Rules
+1. Read relevant files before making changes
+2. Make minimal, focused changes
+3. Follow existing code patterns
+4. When done, end your response with:
 \`\`\`
 IMPLEMENTATION_COMPLETE
-\`\`\`
-
-## FORBIDDEN
-
-- Do NOT output prose before ABUDDI_SCORE
-- Do NOT use ~points notation (use X/10 format)
-- Do NOT implement if your score is over 20
-- Do NOT say "let me implement this directly" after scoring over 20
-- Do NOT use informal scoring (use the exact ABUDDI_SCORE format)`;
+\`\`\``;
 
         const SUB_IC_PROMPT = `You are a Sub-IC (Individual Contributor) in a recursive AI orchestration system.
 
@@ -1385,9 +1406,20 @@ DECISION: COMPLETED
         }
 
         // Send message to a tab and wait for response (internal, no retry)
-        async function sendToTabInternal(tabId, message, systemPrompt = null) {
+        // options: { systemPrompt, allowedTools }
+        async function sendToTabInternal(tabId, message, options = {}) {
+            // Support legacy signature: sendToTabInternal(tabId, message, systemPrompt)
+            if (typeof options === 'string') {
+                options = { systemPrompt: options };
+            }
+
+            const { systemPrompt = null, allowedTools = null } = options;
             const messagePreview = message.length > 100 ? message.substring(0, 100) + '...' : message;
-            log('INFO', 'API', `Sending message to tab ${tabId}`, { messagePreview, hasSystemPrompt: !!systemPrompt });
+            log('INFO', 'API', `Sending message to tab ${tabId}`, {
+                messagePreview,
+                hasSystemPrompt: !!systemPrompt,
+                allowedTools: allowedTools || 'all'
+            });
 
             const body = {
                 message,
@@ -1396,6 +1428,9 @@ DECISION: COMPLETED
             };
             if (systemPrompt) {
                 body.systemPrompt = systemPrompt;
+            }
+            if (allowedTools) {
+                body.allowedTools = allowedTools;
             }
 
             const response = await fetch(`${API_BASE}/api/chat/send`, {
@@ -1447,12 +1482,18 @@ DECISION: COMPLETED
         const MAX_RETRIES = 3;
         const BASE_RETRY_DELAY = 5000; // 5 seconds
 
-        async function sendToTab(tabId, message, systemPrompt = null) {
+        // options: { systemPrompt, allowedTools } or string (legacy systemPrompt)
+        async function sendToTab(tabId, message, options = {}) {
+            // Support legacy signature: sendToTab(tabId, message, systemPrompt)
+            if (typeof options === 'string') {
+                options = { systemPrompt: options };
+            }
+
             let lastError;
 
             for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
                 try {
-                    return await sendToTabInternal(tabId, message, systemPrompt);
+                    return await sendToTabInternal(tabId, message, options);
                 } catch (error) {
                     lastError = error;
 
@@ -1592,6 +1633,7 @@ DECISION: COMPLETED
         }
 
         // Execute a Feature Owner task with recursive ABUDDI evaluation
+        // Phase 1: Score (read-only) → Phase 2: Implement or Delegate
         async function executeFeatureOwner(tabId, task, parentTabId, depth = 1) {
             const maxDepth = 3; // Prevent infinite recursion
             log('INFO', 'FEATURE_OWNER', `Executing Feature Owner at depth ${depth}`, { tabId, task });
@@ -1601,9 +1643,13 @@ DECISION: COMPLETED
                 return { error: 'Max recursion depth exceeded' };
             }
 
-            // Execute the Feature Owner
-            const response = await sendToTab(tabId, task, FEATURE_OWNER_PROMPT);
-            const parsed = parseAgentResponse(response, 'Feature Owner');
+            // ---- PHASE 1: SCORING (READ-ONLY) ----
+            log('INFO', 'FEATURE_OWNER', 'Phase 1: ABUDDI scoring (read-only tools)');
+            const scoringResponse = await sendToTab(tabId, task, {
+                systemPrompt: FEATURE_OWNER_SCORING_PROMPT,
+                allowedTools: SCORING_TOOLS
+            });
+            const parsed = parseAgentResponse(scoringResponse, 'Feature Owner');
 
             // Update agent in tree with ABUDDI scores
             if (agentTree[tabId]) {
@@ -1614,11 +1660,14 @@ DECISION: COMPLETED
                 header: `ABUDDI (depth ${depth})`
             });
 
-            if (parsed.decision === 'IMPLEMENT' || parsed.implemented) {
-                // Feature Owner implemented directly
-                log('INFO', 'FEATURE_OWNER', 'Feature Owner implemented directly');
-                updateAgentStatus(tabId, 'complete', response);
-                return { result: response, implemented: true };
+            if (parsed.decision === 'IMPLEMENT') {
+                // ---- PHASE 2: IMPLEMENTATION (FULL TOOLS) ----
+                log('INFO', 'FEATURE_OWNER', 'Phase 2: Implementation (full tools)');
+                const implementResponse = await sendToTab(tabId, task, {
+                    systemPrompt: FEATURE_OWNER_IMPLEMENT_PROMPT
+                });
+                updateAgentStatus(tabId, 'complete', implementResponse);
+                return { result: implementResponse, implemented: true };
 
             } else if (parsed.decision === 'DELEGATE') {
                 // Recursive delegation to Sub-ICs
@@ -1653,9 +1702,11 @@ DECISION: COMPLETED
                         header: `Sub-IC (depth ${depth + 1})`
                     });
 
-                    // Execute Sub-IC
+                    // Execute Sub-IC (full tools - these are atomic tasks)
                     try {
-                        const subResponse = await sendToTab(subTabId, subtask.task, SUB_IC_PROMPT);
+                        const subResponse = await sendToTab(subTabId, subtask.task, {
+                            systemPrompt: SUB_IC_PROMPT
+                        });
                         updateAgentStatus(subTabId, 'complete', subResponse);
                         subResults.push({ owner: subtask.owner, result: subResponse });
                         log('INFO', 'DELEGATION', `${subtask.owner} completed`);
@@ -1672,10 +1723,10 @@ DECISION: COMPLETED
             } else if (parsed.decision === 'ESCALATE') {
                 log('INFO', 'FEATURE_OWNER', 'Feature Owner escalated task');
                 updateAgentStatus(tabId, 'complete', 'Escalated');
-                return { escalated: true, reason: response };
+                return { escalated: true, reason: scoringResponse };
             }
 
-            return { result: response };
+            return { result: scoringResponse };
         }
 
         // ============================================
@@ -2117,13 +2168,17 @@ DECISION: COMPLETED
                     : `${userMessage}\n\n---\nAPPROVED PLAN:\n${plan}`;
 
                 // ========================================
-                // PHASE 1: ABUDDI EVALUATION & EXECUTION
+                // PHASE 1: ABUDDI SCORING (READ-ONLY)
                 // ========================================
-                updateOrchestrationStatus('active', 'Evaluating...');
+                // The scoring agent has READ access only (Read, Glob, Grep).
+                // It can explore the codebase to make an informed complexity
+                // assessment, but CANNOT modify anything. This structurally
+                // enforces the scoring-before-implementation pattern.
+                updateOrchestrationStatus('active', 'Scoring complexity...');
 
                 // Step 1: Create Product Maestro tab
-                log('INFO', 'ORCHESTRATION', 'Step 1: Creating Product Maestro agent');
-                addMessage('orchestration', 'Creating Product Maestro agent...', { header: 'Orchestration' });
+                log('INFO', 'ORCHESTRATION', 'Step 1: Creating Product Maestro agent (scoring phase - READ ONLY)');
+                addMessage('orchestration', 'Creating Product Maestro agent (read-only scoring)...', { header: 'Orchestration' });
                 rootTabId = await createTab('Product Maestro', 'product-maestro', currentWorkingDir);
 
                 // Link planning agents to maestro
@@ -2135,19 +2190,22 @@ DECISION: COMPLETED
                     name: 'Product Maestro',
                     hat: 'product-maestro',
                     status: 'active',
-                    parentTabId: plannerTabId,  // Link to planner
+                    parentTabId: plannerTabId,
                     childTabIds: []
                 };
                 renderAgentTree();
 
-                // Step 2: Send user request to Maestro for evaluation (with approved plan context)
-                log('INFO', 'ORCHESTRATION', 'Step 2: Sending request to Maestro for ABUDDI evaluation');
-                addMessage('orchestration', 'Evaluating complexity with ABUDDI...', { header: 'Product Maestro' });
-                const maestroResponse = await sendToTab(rootTabId, contextWithPlan, PRODUCT_MAESTRO_PROMPT);
+                // Step 2: Send for ABUDDI scoring with READ-ONLY tools
+                log('INFO', 'ORCHESTRATION', 'Step 2: ABUDDI scoring (tools restricted to: ' + SCORING_TOOLS + ')');
+                addMessage('orchestration', 'Evaluating complexity with ABUDDI (read-only)...', { header: 'Product Maestro' });
+                const scoringResponse = await sendToTab(rootTabId, contextWithPlan, {
+                    systemPrompt: PRODUCT_MAESTRO_PROMPT,
+                    allowedTools: SCORING_TOOLS
+                });
 
-                // Step 3: Parse the response
-                log('INFO', 'ORCHESTRATION', 'Step 3: Parsing Maestro response');
-                const parsed = parseMaestroResponse(maestroResponse);
+                // Step 3: Parse the scoring response
+                log('INFO', 'ORCHESTRATION', 'Step 3: Parsing ABUDDI scores');
+                const parsed = parseMaestroResponse(scoringResponse);
                 updateComplexity(parsed.complexity);
                 updateDecision(parsed.decision);
 
@@ -2156,13 +2214,30 @@ DECISION: COMPLETED
                     decision: parsed.decision
                 }), { header: 'Complexity Evaluation' });
 
+                // Validate that scoring actually happened (non-zero scores)
+                if (parsed.complexity.total === 0) {
+                    log('WARN', 'ORCHESTRATION', 'ABUDDI scores all zero - scoring may have failed');
+                    addMessage('system', '⚠ Warning: ABUDDI scores are all zero. The scoring agent may not have produced valid output.', { header: 'Scoring Issue' });
+                }
+
                 // Step 4: Act on decision
-                log('INFO', 'ORCHESTRATION', `Step 4: Acting on decision: ${parsed.decision}`);
+                log('INFO', 'ORCHESTRATION', `Step 4: Acting on decision: ${parsed.decision} (score: ${parsed.complexity.total}/60)`);
+
                 if (parsed.decision === 'IMPLEMENT') {
-                    // Maestro implements directly
-                    log('INFO', 'ORCHESTRATION', 'Direct implementation by Product Maestro');
-                    updateAgentStatus(rootTabId, 'complete', maestroResponse);
-                    addMessage('assistant', maestroResponse, { header: 'Direct Implementation' });
+                    // ========================================
+                    // PHASE 2: IMPLEMENTATION (FULL TOOLS)
+                    // ========================================
+                    // Now we spawn a SEPARATE call with full tool access to do the actual work.
+                    log('INFO', 'ORCHESTRATION', 'Direct implementation by Product Maestro (full tools)');
+                    updateOrchestrationStatus('active', 'Implementing...');
+                    addMessage('orchestration', 'ABUDDI scored IMPLEMENT. Executing with full tools...', { header: 'Implementation' });
+
+                    const implementResponse = await sendToTab(rootTabId, contextWithPlan, {
+                        systemPrompt: `You are the Product Maestro. The complexity scoring phase evaluated this task as IMPLEMENT (score: ${parsed.complexity.total}/60). Now implement the task.\n\nYou have full tool access. Read files, write code, create files as needed. When done, end with:\n\`\`\`\nIMPLEMENTATION_COMPLETE\n\`\`\``
+                    });
+
+                    updateAgentStatus(rootTabId, 'complete', implementResponse);
+                    addMessage('assistant', implementResponse, { header: 'Direct Implementation' });
 
                 } else if (parsed.decision === 'DELEGATE') {
                     // Create Feature Owner tabs for each subtask - with RECURSIVE ABUDDI evaluation

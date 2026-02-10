@@ -1,6 +1,6 @@
 const WebSocket = require('ws');
 const http = require('http');
-const { spawn } = require('child_process');
+const { spawn, execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -62,6 +62,11 @@ class ClaudeProxy {
     this.claudeChatProcesses = new Map(); // Track Claude processes per chat conversation
     this.clientTypes = new Map(); // Track client types: 'claude-chat', 'game-studio', 'pipeline', etc.
     this.hatsDir = path.join(__dirname, '..', 'claude-chat', 'hats'); // Directory for hat JSON files
+
+    // Debounce timer for saveApiTabs to avoid blocking the event loop
+    this._saveApiTabsTimer = null;
+    this._saveApiTabsPending = false;
+    this._saveApiTabsWriting = false;
 
     // REST API: Track chat requests and responses
     this.chatApiRequests = new Map(); // requestId -> { status, response, streamingText, tools, errors, startTime }
@@ -2831,14 +2836,23 @@ Provide a coherent, synthesized response that combines all successful results an
 
       // Spawn Claude with streaming
       const { ANTHROPIC_API_KEY: _apiKey, ...cleanEnv } = process.env;
-      const claude = spawn(this.claudePath, [
+      const cliArgs = [
         '--permission-mode', 'bypassPermissions',
         '--print',
         '--verbose',
         '--output-format', 'stream-json',
         '--include-partial-messages',
-        '-'
-      ], {
+      ];
+
+      // If allowedTools specified, restrict which tools Claude can use
+      if (body.allowedTools) {
+        cliArgs.push('--tools', body.allowedTools);
+        console.log(`[PROXY] [API] Restricting tools to: ${body.allowedTools} for request ${requestId}`);
+      }
+
+      cliArgs.push('-');
+
+      const claude = spawn(this.claudePath, cliArgs, {
         cwd: workingDir,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...cleanEnv, PWD: workingDir }
@@ -6028,6 +6042,28 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
   }
 
   saveApiTabs() {
+    // Debounced async save - coalesces rapid calls into a single write
+    // This prevents blocking the event loop with synchronous 1MB+ file writes
+    if (this._saveApiTabsTimer) {
+      // Already scheduled - the pending save will include latest state
+      return;
+    }
+
+    this._saveApiTabsTimer = setTimeout(() => {
+      this._saveApiTabsTimer = null;
+      this._flushApiTabs();
+    }, 500); // Coalesce saves within 500ms window
+  }
+
+  _flushApiTabs() {
+    if (this._saveApiTabsWriting) {
+      // Write in progress - schedule another after it finishes
+      this._saveApiTabsPending = true;
+      return;
+    }
+
+    this._saveApiTabsWriting = true;
+
     try {
       // Convert Map to object for JSON serialization
       const tabsObj = {};
@@ -6041,9 +6077,26 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
         savedAt: new Date().toISOString()
       };
 
-      fs.writeFileSync(this.apiTabsFile, JSON.stringify(data, null, 2));
-      console.log(`[PROXY] Saved ${this.chatApiTabs.size} API tabs to disk`);
+      // Use compact JSON (no pretty-print) and async write to avoid blocking event loop
+      const json = JSON.stringify(data);
+
+      fs.writeFile(this.apiTabsFile, json, (err) => {
+        this._saveApiTabsWriting = false;
+
+        if (err) {
+          console.error('[PROXY] Error saving API tabs:', err);
+        } else {
+          console.log(`[PROXY] Saved ${this.chatApiTabs.size} API tabs to disk`);
+        }
+
+        // If another save was requested while we were writing, flush again
+        if (this._saveApiTabsPending) {
+          this._saveApiTabsPending = false;
+          this._flushApiTabs();
+        }
+      });
     } catch (error) {
+      this._saveApiTabsWriting = false;
       console.error('[PROXY] Error saving API tabs:', error);
     }
   }
@@ -6210,6 +6263,37 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
       context += '</hat-documentation>\n\n';
     }
 
+    // Run context scripts and append output
+    if (hat.contextScripts && hat.contextScripts.length > 0) {
+      let scriptOutputs = '';
+      for (const scriptPath of hat.contextScripts) {
+        try {
+          if (fs.existsSync(scriptPath)) {
+            const startTime = Date.now();
+            const output = execSync(scriptPath, {
+              timeout: 10000, // 10 second hard limit per script
+              encoding: 'utf8',
+              stdio: ['pipe', 'pipe', 'pipe']
+            });
+            const elapsed = Date.now() - startTime;
+            console.log(`[PROXY] [CONTEXT-SCRIPT] ${path.basename(scriptPath)} completed in ${elapsed}ms (${output.length} chars)`);
+            scriptOutputs += output;
+          } else {
+            console.log(`[PROXY] [CONTEXT-SCRIPT] Script not found: ${scriptPath}`);
+          }
+        } catch (error) {
+          if (error.killed) {
+            console.error(`[PROXY] [CONTEXT-SCRIPT] ${path.basename(scriptPath)} timed out after 10s`);
+          } else {
+            console.error(`[PROXY] [CONTEXT-SCRIPT] ${path.basename(scriptPath)} error: ${error.message}`);
+          }
+        }
+      }
+      if (scriptOutputs) {
+        context += `<hat-scripts-context>\n${scriptOutputs}\n</hat-scripts-context>\n\n`;
+      }
+    }
+
     return context;
   }
 
@@ -6276,6 +6360,46 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
         }
       }
       combinedContext += '</hat-documentation>\n\n';
+    }
+
+    // Combine all context scripts from all hats (deduped by path)
+    const allScriptPaths = new Set();
+    for (const hat of loadedHats) {
+      if (hat.contextScripts && hat.contextScripts.length > 0) {
+        for (const scriptPath of hat.contextScripts) {
+          allScriptPaths.add(scriptPath);
+        }
+      }
+    }
+
+    if (allScriptPaths.size > 0) {
+      let scriptOutputs = '';
+      for (const scriptPath of allScriptPaths) {
+        try {
+          if (fs.existsSync(scriptPath)) {
+            const startTime = Date.now();
+            const output = execSync(scriptPath, {
+              timeout: 10000,
+              encoding: 'utf8',
+              stdio: ['pipe', 'pipe', 'pipe']
+            });
+            const elapsed = Date.now() - startTime;
+            console.log(`[PROXY] [CONTEXT-SCRIPT] ${path.basename(scriptPath)} completed in ${elapsed}ms (${output.length} chars)`);
+            scriptOutputs += output;
+          } else {
+            console.log(`[PROXY] [CONTEXT-SCRIPT] Script not found: ${scriptPath}`);
+          }
+        } catch (error) {
+          if (error.killed) {
+            console.error(`[PROXY] [CONTEXT-SCRIPT] ${path.basename(scriptPath)} timed out after 10s`);
+          } else {
+            console.error(`[PROXY] [CONTEXT-SCRIPT] ${path.basename(scriptPath)} error: ${error.message}`);
+          }
+        }
+      }
+      if (scriptOutputs) {
+        combinedContext += `<hat-scripts-context>\n${scriptOutputs}\n</hat-scripts-context>\n\n`;
+      }
     }
 
     return combinedContext;
