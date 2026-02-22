@@ -38,6 +38,8 @@ const app = (function() {
       conversationId: null,
       isProcessing: false,
       messages: [], // {type: 'user'|'assistant'|'system'|'error', content: string}
+      _messagesLoaded: true, // New tabs have no messages to load
+      _messageCount: 0,
       // Usage tracking per tab
       totalCost: 0,
       totalInputTokens: 0,
@@ -111,8 +113,8 @@ const app = (function() {
       const apiTabs = await fetchApiTabs();
 
       if (apiTabs && apiTabs.length > 0) {
-        // API has tabs - use them as source of truth
-        console.log('[TABS] Loaded', apiTabs.length, 'tabs from API');
+        // API has tabs - use them as source of truth (lightweight metadata only)
+        console.log('[TABS] Loaded', apiTabs.length, 'tab metadata from API (messages lazy-loaded)');
         tabs = apiTabs;
         apiTabsLoaded = true;
 
@@ -128,7 +130,7 @@ const app = (function() {
         updateTabIdCounter();
 
         renderTabs();
-        switchToTab(activeTabId);
+        switchToTab(activeTabId); // This will lazy-load messages for the active tab
 
       } else {
         // No API tabs - check localStorage for migration
@@ -225,14 +227,34 @@ const app = (function() {
       }
       const data = await response.json();
 
-      // Convert API tab format to frontend tab format
+      // Create lightweight tab objects from list metadata (no message history yet)
+      // Messages are lazy-loaded when a tab is switched to
       const fetchedTabs = [];
       for (const apiTab of (data.tabs || [])) {
-        // Fetch full tab data with messages
-        const fullTab = await fetchApiTabDetails(apiTab.tabId);
-        if (fullTab) {
-          fetchedTabs.push(fullTab);
-        }
+        fetchedTabs.push({
+          id: apiTab.tabId,
+          title: apiTab.name || apiTab.tabId,
+          directory: apiTab.workingDirectory || '/mnt/c/github/claudeplus',
+          conversationId: null,
+          isProcessing: false,
+          messages: [],
+          _messagesLoaded: false, // Flag: messages not yet loaded from API
+          _messageCount: apiTab.messageCount || 0,
+          totalCost: 0,
+          totalInputTokens: 0,
+          totalOutputTokens: 0,
+          messageCount: apiTab.messageCount || 0,
+          toolLog: [],
+          lastToolState: '',
+          lastTodoState: [],
+          todos: [],
+          streamText: '',
+          typingQueue: '',
+          lastTotalLength: 0,
+          thinkingText: '',
+          hatIds: apiTab.hatIds || [],
+          pipelineId: null
+        });
       }
       return fetchedTabs;
     } catch (e) {
@@ -378,6 +400,11 @@ const app = (function() {
   }
 
   async function updateTabInApi(tab) {
+    // Don't overwrite API messages if messages haven't finished loading from API
+    if (tab._messagesLoaded !== true) {
+      return;
+    }
+
     // Debounce API saves - don't save if we're already saving this tab
     if (pendingApiSaves.has(tab.id)) {
       return;
@@ -556,7 +583,31 @@ const app = (function() {
     // Update directory input
     document.getElementById('workingDir').value = tab.directory;
 
-    // Re-render messages
+    // Lazy-load messages from API if not yet loaded
+    if (tab._messagesLoaded === false && tab._messageCount > 0) {
+      tab._messagesLoaded = 'loading'; // Prevent re-fetch, but block API saves until done
+      console.log('[TABS] Lazy-loading messages for tab:', tabId);
+      fetchApiTabDetails(tabId).then(fullTab => {
+        if (fullTab && tab.id === tabId) {
+          tab.messages = fullTab.messages;
+          tab.totalCost = fullTab.totalCost || 0;
+          tab.totalInputTokens = fullTab.totalInputTokens || 0;
+          tab.totalOutputTokens = fullTab.totalOutputTokens || 0;
+          tab.messageCount = fullTab.messages.length;
+          tab._messagesLoaded = true; // NOW safe to save to API
+          // Re-render if this tab is still active
+          if (activeTabId === tabId) {
+            renderMessages(tab);
+            updateActivityPanel(tab);
+          }
+        }
+      }).catch(e => {
+        tab._messagesLoaded = false; // Allow retry on failure
+        console.warn('[TABS] Failed to lazy-load messages:', tabId, e);
+      });
+    }
+
+    // Re-render messages (shows existing or empty while loading)
     renderMessages(tab);
 
     // Update activity panel
@@ -1172,6 +1223,10 @@ const app = (function() {
             <label>Documentation Paths (one per line)</label>
             <textarea id="hatDocPaths" rows="3" placeholder="/path/to/doc1.md&#10;/path/to/doc2.txt">${(editHat.documentationPaths || []).join('\n')}</textarea>
           </div>
+          <div class="hat-editor-row">
+            <label>Context Scripts (one per line, executed before each message)</label>
+            <textarea id="hatContextScripts" rows="2" placeholder="/path/to/context-script.sh">${(editHat.contextScripts || []).join('\n')}</textarea>
+          </div>
         </div>
         <div class="hat-editor-footer">
           ${isEdit && !editHat.isDefault ? `<button class="hat-delete-btn" onclick="app.deleteHat('${editHat.id}')">Delete</button>` : '<div></div>'}
@@ -1221,6 +1276,8 @@ const app = (function() {
     const id = existingId || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
     const docPaths = docPathsRaw.split('\n').map(p => p.trim()).filter(p => p);
+    const contextScriptsRaw = document.getElementById('hatContextScripts').value;
+    const contextScripts = contextScriptsRaw.split('\n').map(p => p.trim()).filter(p => p);
 
     const hatData = {
       id,
@@ -1230,6 +1287,7 @@ const app = (function() {
       color,
       systemPrompt,
       documentationPaths: docPaths,
+      contextScripts,
       isDefault: false
     };
 
@@ -1794,7 +1852,11 @@ const app = (function() {
     return div.innerHTML;
   }
 
-  function sendMessage() {
+  // Preflight Agent System
+  // Context scripts are now executed server-side by the proxy when building hat context.
+  // No client-side preflight agent needed.
+
+  async function sendMessage() {
     const tab = getActiveTab();
     if (!tab) return;
 
