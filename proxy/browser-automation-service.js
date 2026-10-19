@@ -218,6 +218,15 @@ class BrowserAutomationService {
     });
   }
 
+  async screenshotBase64(sessionId, options = {}) {
+    return await this.callTool('browser_screenshot', {
+      sessionId,
+      returnBase64: true,
+      fullPage: options.fullPage || false,
+      selector: options.selector
+    });
+  }
+
   async getText(sessionId, selector) {
     return await this.callTool('browser_get_text', { sessionId, selector });
   }

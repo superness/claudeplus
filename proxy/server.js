@@ -431,6 +431,13 @@ class ClaudeProxy {
       return;
     }
 
+    // GET /api/chat/stream/:requestId - SSE token stream
+    if (req.url.startsWith('/api/chat/stream/') && req.method === 'GET') {
+      const requestId = req.url.replace('/api/chat/stream/', '').split('?')[0];
+      this.handleChatApiStream(req, res, requestId);
+      return;
+    }
+
     // POST /api/chat/abort/:requestId - Abort a running request
     if (req.url.startsWith('/api/chat/abort/') && req.method === 'POST') {
       const requestId = req.url.replace('/api/chat/abort/', '').split('?')[0];
@@ -771,6 +778,7 @@ class ClaudeProxy {
         tools: [],
         todos: [],
         errors: [],
+        usage: { inputTokens: 0, outputTokens: 0 },
         startTime: Date.now(),
         tabId: tabId,
         apiTab: apiTab, // Reference to API tab for updating
@@ -841,6 +849,7 @@ class ClaudeProxy {
           tools: req.tools,
           todos: req.todos,
           errors: req.errors,
+          usage: req.usage || { inputTokens: 0, outputTokens: 0 },
           duration: Date.now() - req.startTime
         }));
         return;
@@ -886,6 +895,54 @@ class ClaudeProxy {
       hasResponse: request.response !== null,
       error: request.errors && request.errors.length > 0 ? request.errors.join(', ') : null
     }));
+  }
+
+  // GET /api/chat/stream/:requestId - SSE real-time token stream
+  handleChatApiStream(req, res, requestId) {
+    const request = this.chatApiRequests.get(requestId);
+    if (!request) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Request not found' }));
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+      'Connection': 'keep-alive',
+    });
+
+    let sentLength = 0;
+    let timer = null;
+    let closed = false;
+
+    const send = (event, data) => {
+      if (!closed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const poll = () => {
+      if (closed) return;
+      const r = this.chatApiRequests.get(requestId);
+      if (!r) { send('error', { error: 'request gone' }); res.end(); return; }
+
+      // Push any new text as token events
+      if (r.streamingText.length > sentLength) {
+        send('token', { text: r.streamingText.slice(sentLength) });
+        sentLength = r.streamingText.length;
+      }
+
+      if (r.status === 'completed' || r.status === 'error' || r.status === 'aborted') {
+        send('done', { response: r.response, status: r.status });
+        res.end();
+        return;
+      }
+
+      timer = setTimeout(poll, 80);
+    };
+
+    req.on('close', () => { closed = true; if (timer) clearTimeout(timer); });
+    poll();
   }
 
   // POST /api/chat/abort/:requestId - Abort a running request
@@ -2935,6 +2992,20 @@ Provide a coherent, synthesized response that combines all successful results an
             // Result event (final output)
             else if (event.type === 'result' && event.result) {
               request.streamingText = event.result;
+              if (event.usage) {
+                request.usage.inputTokens  += event.usage.input_tokens  || 0;
+                request.usage.outputTokens += event.usage.output_tokens || 0;
+              }
+            }
+
+            // message_start carries input token count
+            else if (event.type === 'message_start' && event.message?.usage) {
+              request.usage.inputTokens += event.message.usage.input_tokens || 0;
+            }
+
+            // message_delta carries output token count
+            else if (event.type === 'message_delta' && event.usage) {
+              request.usage.outputTokens += event.usage.output_tokens || 0;
             }
 
           } catch (e) {
@@ -3097,6 +3168,26 @@ Provide a coherent, synthesized response that combines all successful results an
 
           case 'screenshot':
             result = await this.browserAutomation.screenshot(args.sessionId, args.path, args.options);
+            break;
+
+          case 'screenshot-base64':
+            result = await this.browserAutomation.screenshotBase64(args.sessionId, args.options);
+            break;
+
+          case 'get-text':
+            result = await this.browserAutomation.getText(args.sessionId, args.selector);
+            break;
+
+          case 'get-attribute':
+            result = await this.browserAutomation.getAttribute(args.sessionId, args.selector, args.attribute);
+            break;
+
+          case 'wait-for-selector':
+            result = await this.browserAutomation.waitForSelector(args.sessionId, args.selector, args.state, args.timeout);
+            break;
+
+          case 'get-page-info':
+            result = await this.browserAutomation.getPageInfo(args.sessionId);
             break;
 
           case 'get-console-logs':

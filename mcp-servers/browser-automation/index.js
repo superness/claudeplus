@@ -502,16 +502,37 @@ class BrowserAutomationServer {
   }
 
   async screenshot(args) {
-    const { sessionId, path, fullPage = false, selector } = args;
+    const { sessionId, path, fullPage = false, selector, returnBase64 = false } = args;
     const page = this.pages.get(sessionId);
     if (!page) throw new Error(`Session ${sessionId} not found`);
 
+    let buffer;
     if (selector) {
       const element = await page.$(selector);
       if (!element) throw new Error(`Element not found: ${selector}`);
-      await element.screenshot({ path });
+      if (returnBase64) {
+        buffer = await element.screenshot();
+      } else {
+        await element.screenshot({ path });
+      }
     } else {
-      await page.screenshot({ path, fullPage });
+      if (returnBase64) {
+        buffer = await page.screenshot({ fullPage });
+      } else {
+        await page.screenshot({ path, fullPage });
+      }
+    }
+
+    if (returnBase64) {
+      const base64 = buffer.toString('base64');
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ base64: `data:image/png;base64,${base64}` })
+          }
+        ]
+      };
     }
 
     return {

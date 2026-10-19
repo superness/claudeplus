@@ -1,0 +1,4592 @@
+{
+  "sessionId": "maestro-session-1770423865688",
+  "savedAt": "2026-02-07T00:34:58.379Z",
+  "entries": [
+    {
+      "timestamp": "2026-02-07T00:24:25.688Z",
+      "level": "INFO",
+      "category": "ORCHESTRATION",
+      "message": "========== NEW ORCHESTRATION SESSION ==========",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:24:25.690Z",
+      "level": "INFO",
+      "category": "ORCHESTRATION",
+      "message": "User request: Design: 25 Tester Agent Swarm\n\n\nHere's what we're working with and what the design needs to address.\n\nCurrent State\n\n\n| Resource | Available | Notes |\n|----------|-----------|-------|\n| RAM | 15 GB (8.3 GB free) | Each Claude process ~150-300 MB, each Chrome ~50-100 MB |\n| CPUs | 20 cores | Plenty |\n| File descriptors | 1,048,576 | No issue |\n| Existing tabs | 17 (mostly idle) | Cleanup candidates |\n| Running nodes | 2 (testnet + regtest) | Testnet has 3 peers |\n| Forum-clients | 2 (5173 + 5181) | Main + tester |\n| Chromium instances | 6 already running | From previous browser automation |\n| Proxy | Port 8081 | Single-threaded Node.js event loop |\n\nThe Fundamental Constraint\n\n\nRunning 25 concurrent Claude Code processes (each ~200 MB) + 25 Chrome browser contexts (each ~75 MB) simultaneously:\n\n25 Claude processes: 25 × 200 MB = ~5 GB\n25 Chrome contexts:  25 × 75 MB  = ~1.9 GB (shared browser, isolated contexts)\nProxy + overhead:                 = ~0.5 GB\n────────────────────────────────────────────\nTotal:                             ~7.4 GB\n\n\nWith 8.3 GB free, we're tight but feasible IF we batch rather than blast.\n\nThe Two Big Architecture Questions\n\n\nQuestion 1: Does each tester need their own node?\n\nNo. The node identity issue can be sidestepped. The forum-client generates identities client-side in localStorage. Multiple browser contexts connecting to the SAME node can each have their OWN identity. The node just relays their RPC calls. The identity is in the browser, not the node.\n\nQuestion 2: Does each tester need their own Claude Code process?\n\nYes, but not simultaneously. We batch them.\n\nProposed Architecture\n\n\n                    ┌─────────────────────────┐\n                    │     SWARM OVERSEER       │\n                    │  (1 persistent agent)    │\n                    │  - Dispatches waves      │\n                    │  - Tracks results        │\n                    │  - Detects regressions   │\n                    │  - Reports to executive  │\n                    └────────┬────────────────┘\n                             │\n              ┌──────────────┼──────────────┐\n              │              │              │\n        ┌─────┴─────┐ ┌─────┴─────┐ ┌─────┴─────┐\n        │  WAVE 1   │ │  WAVE 2   │ │  WAVE 3   │\n        │ 5 testers │ │ 5 testers │ │ 5 testers │\n        │ (parallel)│ │ (parallel)│ │ (parallel) │\n        └───────────┘ └───────────┘ └───────────┘\n              │              │              │\n        ┌─────┴─────┐ ┌─────┴─────┐ ┌─────┴─────┐\n        │  WAVE 4   │ │  WAVE 5   │ │  CLEANUP   │\n        │ 5 testers │ │ 5 testers │ │  & REPORT  │\n        └───────────┘ └───────────┘ └───────────┘\n\n\nWave-based execution: 5 agents at a time (5 × 200 MB = 1 GB), safe margin.\n\nTester Personas (25 roles)\n\n\nRather than 25 identical testers, each has a persona that dictates what they test:\n\n| Wave | Tester | Persona | Tests |\n|------|--------|---------|-------|\n| 1 | Tester-01 | Newcomer | First-visit flow: no identity, no sponsor |\n| | Tester-02 | Sponsor Seeker | Find offers, claim sponsorship, get approved |\n| | Tester-03 | Content Creator | Create threads, post replies, add images |\n| | Tester-04 | Lurker | Browse spaces, read threads, never post |\n| | Tester-05 | Power User | Create spaces, make offers, manage claims |\n| 2 | Tester-06 | Mobile Simul | Small viewport (375x812), touch-like interactions |\n| | Tester-07 | Slow Network | Throttled connection, verify timeout handling |\n| | Tester-08 | Multi-Tab | Open same space in 3 tabs, check consistency |\n| | Tester-09 | Search User | Search everything, verify results |\n| | Tester-10 | Private Space | Create private space, invite, encrypt |\n| 3 | Tester-11 | Spammer | Rapid posts to test rate limiting |\n| | Tester-12 | Engager | React to everything, test engagement PoW |\n| | Tester-13 | Profile Editor | Set display name, bio, avatar |\n| | Tester-14 | Reporter | Report content, block users |\n| | Tester-15 | Thread Diver | Deep nested replies (5+ levels) |\n| 4 | Tester-16 | Decay Watcher | Find old content, check decay indicators |\n| | Tester-17 | Cross-Space | Post same content in 3+ spaces |\n| | Tester-18 | Identity Manager | Export, delete, reimport identity |\n| | Tester-19 | Error Hunter | Invalid inputs, boundary conditions |\n| | Tester-20 | Accessibility | Keyboard navigation, screen reader compat |\n| 5 | Tester-21 | Concurrent User | Act while others are acting (race conditions) |\n| | Tester-22 | Node Switcher | Switch between testnet/regtest mid-session |\n| | Tester-23 | Bookmark User | Direct URL navigation, deep links |\n| | Tester-24 | Fresh Install | Clear all state, start from zero |\n| | Tester-25 | Regression | Retest all previously-fixed bugs |\n\nInfrastructure Shared Between All 25\n\n\nShared:\n├── 1 Swimchain testnet node (port 19735/19736)\n├── 1 Forum-client dev server (port 5173)\n├── 1 Chromium browser (shared process, isolated contexts)\n└── 1 Proxy server (port 8081)\n\nPer-Tester (created at dispatch time):\n├── 1 Chat API tab (Tester-01 through Tester-25)\n├── 1 Browser context (isolated localStorage/cookies)\n└── 1 Identity (generated in browser on first visit)\n\n\nHow the Swarm Overseer Works\n\n\nThe Overseer is a single persistent agent tab that:\n\n1. Initializes — Creates all 25 tester tabs via Chat API, cleans up stale tabs\n2. Dispatches waves — Sends 5 testers at a time with persona-specific instructions\n3. Collects results — Polls for completion, extracts pass/fail/bugs\n4. Deduplicates bugs — Same bug found by 3 testers = 1 bug with 3 witnesses\n5. Generates report — Executive-level HTML with heatmap, screenshots, pass rates\n\nReport Format\n\n\nThe Overseer produces a structured JSON result per tester:\n\n{\n  \"testerId\": \"Tester-03\",\n  \"persona\": \"Content Creator\",\n  \"wave\": 1,\n  \"duration_sec\": 180,\n  \"tests_run\": 8,\n  \"tests_passed\": 6,\n  \"tests_failed\": 2,\n  \"bugs\": [\n    {\n      \"id\": \"BUG-2026-042\",\n      \"severity\": \"high\",\n      \"title\": \"Thread creation hangs after PoW\",\n      \"steps\": [\"Navigate to /spaces/X/new\", \"Fill title and body\", \"Submit\"],\n      \"expected\": \"Thread created, redirect to thread view\",\n      \"actual\": \"Spinner never resolves\",\n      \"screenshot\": \"/screenshots/tester-03-bug-042.png\"\n    }\n  ],\n  \"screenshots\": [\"/screenshots/tester-03-step-1.png\", \"...\"]\n}\n\n\nWhat Needs to Be Built\n\n\n| Component | Exists? | Work Needed |\n|-----------|---------|-------------|\n| Chat API tabs | Yes | Create 25 + 1 overseer |\n| Browser automation | Yes | Need multi-context manager |\n| Wave dispatcher | No | Script to batch 5-at-a-time |\n| Persona definitions | No | JSON configs per persona |\n| Result collector | No | Parse agent responses, deduplicate |\n| Report generator | No | HTML executive report from results |\n| Tester prompt templates | No | Per-persona test instructions |\n\nEstimated Memory Profile\n\n\nIdle state (no testers):        ~7.2 GB used (current)\nWave of 5 testers running:      ~8.2 GB used (+1 GB)\nPeak (5 testers + browser):     ~9.0 GB used\nPost-wave cleanup:              ~7.5 GB used\n\n\nSafe within the 15 GB total.\n\nRisks\n\n\n| Risk | Mitigation |\n|------|------------|\n| Claude API rate limits | Batch waves, 60s cooldown between waves |\n| Browser context leaks | Force-close contexts between waves |\n| RPC rate limiting (20 write/min) | Stagger write-heavy testers across waves |\n| Agent hangs (>10 min) | Overseer timeout + abort per tester |\n| Memory pressure | Monitor with free -m between waves |\n| Proxy event loop blocking | Sequential wave dispatch, not parallel blast |",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:24:25.691Z",
+      "level": "INFO",
+      "category": "ORCHESTRATION",
+      "message": "Working directory: /mnt/c/github/swimchain",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:24:25.692Z",
+      "level": "INFO",
+      "category": "ORCHESTRATION",
+      "message": "Phase 0: Planning & Review",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:24:25.693Z",
+      "level": "INFO",
+      "category": "PLANNING",
+      "message": "--- Starting Planning Phase via Pipeline Engine ---",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:24:25.698Z",
+      "level": "INFO",
+      "category": "PLANNING",
+      "message": "Starting pipeline: maestro-plan-1770423865698",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:24:26.031Z",
+      "level": "INFO",
+      "category": "PLANNING",
+      "message": "Pipeline started: maestro-plan-1770423865698",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "stages": 2
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:26.765Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:28.775Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:30.783Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:32.798Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:34.807Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:36.816Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:38.822Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:40.828Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:42.836Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:44.844Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:46.853Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:48.862Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:50.893Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:52.906Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:54.919Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:56.931Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:24:58.938Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:00.947Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:02.954Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:04.961Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:06.970Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:08.979Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:10.990Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:12.998Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:15.006Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:17.014Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:19.023Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:21.032Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:23.041Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:25.051Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:27.062Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:29.073Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:31.080Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:33.091Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:35.097Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:37.106Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:39.114Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:41.123Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:43.133Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:45.146Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:47.159Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:49.169Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:51.176Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:53.188Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:55.197Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:57.206Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:25:59.214Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:01.267Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:03.276Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:05.285Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:07.295Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:09.304Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:11.313Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:13.321Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:15.329Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:17.338Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:19.346Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:21.353Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:23.362Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:25.371Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:27.380Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:29.392Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:31.400Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:33.408Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:35.416Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:37.425Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:39.433Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:41.441Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:43.449Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:45.458Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:47.466Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:49.475Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:51.482Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:53.490Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:55.499Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:57.508Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:26:59.516Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:01.587Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:03.595Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:05.603Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:07.612Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:09.619Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:11.627Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:13.635Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:15.644Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:17.652Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:19.661Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:21.669Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:23.677Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:25.685Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:27.693Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:29.702Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:31.710Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:33.718Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:35.726Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:37.735Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:39.743Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:41.751Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:43.760Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:45.768Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:47.776Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:49.784Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:51.793Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:53.801Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:55.810Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:57.818Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:27:59.827Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:01.835Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:03.844Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:05.851Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:07.860Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:09.867Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:11.875Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:13.883Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:15.892Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:17.900Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:19.909Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:21.917Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:23.925Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:25.933Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:27.942Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:29.949Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:31.960Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:33.970Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:35.979Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:37.987Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:39.996Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:42.004Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:44.012Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:46.020Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:48.029Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:50.037Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:52.046Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:54.054Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:56.062Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:28:58.071Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:00.082Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:02.089Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:04.099Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:06.108Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:08.115Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:10.122Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:12.131Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:14.139Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:16.147Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:18.156Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:20.166Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:22.178Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:24.185Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:26.194Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:28.202Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:30.211Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:32.218Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:34.226Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:36.235Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:38.244Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:40.252Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:42.260Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:44.269Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:46.278Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:48.289Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:50.297Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:52.306Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:54.314Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:56.322Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:29:58.331Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:00.339Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:02.349Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:04.362Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:06.372Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:08.380Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:10.387Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:12.396Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:14.404Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:16.412Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:18.420Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:20.428Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:22.437Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:24.445Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:26.454Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:28.462Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:30.470Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:32.479Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:34.487Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:36.496Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:38.504Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:40.512Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:42.520Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:44.529Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:46.537Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:48.545Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:50.553Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:52.561Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:54.570Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:56.579Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:30:58.588Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:00.600Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:02.608Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:04.616Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:06.625Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:08.633Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:10.641Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:12.649Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:14.661Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:16.671Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:18.682Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:20.690Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:22.698Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:24.707Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:26.715Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:28.728Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:30.736Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:32.745Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:34.752Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:36.761Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:38.770Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:40.777Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:42.786Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:44.794Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:46.802Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:48.811Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:50.821Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:52.831Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:54.840Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:56.847Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:31:58.857Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:00.865Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:02.873Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:04.881Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:06.890Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:08.898Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:10.905Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:13.570Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:16.563Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:19.571Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:22.566Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:25.582Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:28.580Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:31.578Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:34.566Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:37.565Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:40.573Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:43.569Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:46.572Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:49.570Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:52.565Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:55.559Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:32:58.673Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:00.880Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:02.895Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:04.904Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:06.913Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:08.922Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:10.929Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:12.937Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:14.945Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:16.954Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:18.963Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:20.973Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:22.983Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:24.990Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:27.231Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:29.244Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:31.253Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:33.262Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:35.270Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:37.278Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:39.290Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:41.299Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:43.308Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:45.316Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:47.324Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:49.336Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:51.345Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:53.353Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:55.361Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:57.370Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:33:59.378Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:01.387Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:03.394Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:05.403Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:07.411Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:09.419Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:11.427Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:13.435Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:15.444Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:17.456Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:19.465Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:21.477Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:23.489Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:25.497Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:27.506Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:29.514Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:31.523Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:33.535Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:35.544Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:37.557Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:39.564Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:41.573Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:43.585Z",
+      "level": "DEBUG",
+      "category": "PLANNING",
+      "message": "Pipeline status: running",
+      "data": {
+        "pipelineId": "maestro-plan-1770423865698",
+        "status": "running",
+        "pipelineName": "Maestro Pre-Planning",
+        "currentStage": "Strategic Planning",
+        "stageCount": 1,
+        "startTime": 1770423865976,
+        "error": null
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:45.594Z",
+      "level": "INFO",
+      "category": "PLANNING",
+      "message": "Pipeline completed",
+      "data": {
+        "status": "running"
+      }
+    },
+    {
+      "timestamp": "2026-02-07T00:34:45.597Z",
+      "level": "INFO",
+      "category": "PLANNING",
+      "message": "Plan-review cycle complete",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:34:45.602Z",
+      "level": "INFO",
+      "category": "ORCHESTRATION",
+      "message": "Showing plan for user approval",
+      "data": null
+    },
+    {
+      "timestamp": "2026-02-07T00:34:58.366Z",
+      "level": "INFO",
+      "category": "ORCHESTRATION",
+      "message": "Plan rejected by user",
+      "data": {
+        "feedback": ""
+      }
+    }
+  ]
+}
