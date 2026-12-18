@@ -5973,6 +5973,22 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
   resolveClaudePath() {
     const { execSync } = require('child_process');
 
+    // Explicit override (used when running natively on Windows)
+    if (process.env.CLAUDE_PATH && fs.existsSync(process.env.CLAUDE_PATH)) {
+      return process.env.CLAUDE_PATH;
+    }
+
+    // On Windows, `which` is unavailable; probe known install locations
+    if (process.platform === 'win32') {
+      const winCandidates = [
+        path.join(process.env.USERPROFILE || '', '.local', 'bin', 'claude.exe'),
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'claude', 'claude.exe'),
+      ];
+      for (const p of winCandidates) {
+        if (p && fs.existsSync(p)) return p;
+      }
+    }
+
     // Try to find claude in PATH
     try {
       const claudePath = execSync('which claude 2>/dev/null', { encoding: 'utf8' }).trim();
