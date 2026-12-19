@@ -13,6 +13,26 @@ const InfographicNarrator = require('./infographic-narrator');
 const BrowserAutomationService = require('./browser-automation-service');
 const TestLibraryManager = require('./test-library-manager');
 
+const IS_WINDOWS = process.platform === 'win32';
+
+// Repo root (the folder above proxy/), used as the default base directory.
+const CLAUDEPLUS_ROOT = path.resolve(__dirname, '..');
+
+// Translate a directory into the form this OS can use as a cwd.
+// Windows: /mnt/c/foo -> C:\foo (old WSL-era tabs/pipelines store these).
+// Linux/WSL: C:\foo or C:/foo -> /mnt/c/foo.
+function toLocalPath(dir) {
+  if (!dir || typeof dir !== 'string') return dir;
+  if (IS_WINDOWS) {
+    const m = dir.match(/^\/mnt\/([a-zA-Z])(\/.*)?$/);
+    if (m) return path.win32.normalize(`${m[1].toUpperCase()}:${m[2] || '\\'}`);
+    return dir;
+  }
+  const m = dir.match(/^([a-zA-Z]):[\\/](.*)$/);
+  if (m) return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`.replace(/\/+/g, '/').replace(/\/$/, '');
+  return dir;
+}
+
 // Create log file and override console.log
 const logFile = path.join(__dirname, 'proxy.log');
 const originalConsoleLog = console.log;
@@ -1039,7 +1059,7 @@ class ClaudeProxy {
 
       // Convert Windows paths to WSL paths if needed
       if (workingDir && workingDir.match(/^[A-Z]:\\/)) {
-        workingDir = workingDir.replace(/^([A-Z]):\\/, '/mnt/$1/').replace(/\\/g, '/').toLowerCase();
+        workingDir = toLocalPath(workingDir);
       }
 
       console.log(`[PROXY] [API] Pipeline execution started: ${pipelineId} (${pipeline.name})`);
@@ -2910,7 +2930,7 @@ Provide a coherent, synthesized response that combines all successful results an
       cliArgs.push('-');
 
       const claude = spawn(this.claudePath, cliArgs, {
-        cwd: workingDir,
+        cwd: toLocalPath(workingDir),
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...cleanEnv, PWD: workingDir }
       });
@@ -3281,17 +3301,13 @@ Provide a coherent, synthesized response that combines all successful results an
     } else if (message.type === 'directory-change') {
       console.log(`[PROXY] Directory change request: ${message.directory}`);
 
-      // Convert Windows paths to WSL paths
-      let wslPath = message.directory;
-      if (message.directory.match(/^[A-Z]:\\/)) {
-        // Convert C:\path\to\dir to /mnt/c/path/to/dir
-        wslPath = message.directory.replace(/^([A-Z]):\\/, '/mnt/$1/').replace(/\\/g, '/').toLowerCase();
-        console.log(`[PROXY] Converted Windows path to WSL: ${message.directory} -> ${wslPath}`);
+      // Translate to a path this OS can use (WSL <-> Windows)
+      let wslPath = toLocalPath(message.directory);
+      if (!IS_WINDOWS) {
+        // Clean up any double slashes or malformed paths
+        wslPath = wslPath.replace(/\/+/g, '/').replace(/\/$/, '');
       }
-      
-      // Clean up any double slashes or malformed paths
-      wslPath = wslPath.replace(/\/+/g, '/').replace(/\/$/, '');
-      console.log(`[PROXY] Cleaned WSL path: ${wslPath}`);
+      console.log(`[PROXY] Directory resolved: ${message.directory} -> ${wslPath}`);
       
       // Validate directory exists
       if (fs.existsSync(wslPath)) {
@@ -3379,7 +3395,7 @@ Provide a coherent, synthesized response that combines all successful results an
         const path = require('path');
 
         // Check proxy/pipeline-states, proxy/pipelines, and output/.pipeline-state directories
-        const baseDir = this.baseDirectory || '/mnt/c/github/claudeplus';
+        const baseDir = this.baseDirectory || CLAUDEPLUS_ROOT;
         const pipelineStateDirs = [
           path.join(baseDir, 'proxy/pipeline-states'),
           path.join(baseDir, 'proxy/pipelines'),
@@ -3456,7 +3472,7 @@ Provide a coherent, synthesized response that combines all successful results an
         try {
           const fs = require('fs');
           const path = require('path');
-          const baseDir = this.baseDirectory || '/mnt/c/github/claudeplus';
+          const baseDir = this.baseDirectory || CLAUDEPLUS_ROOT;
 
           // Try to load pipeline state file
           const pipelineStateDirs = [
@@ -3578,7 +3594,7 @@ Provide a coherent, synthesized response that combines all successful results an
           const fs = require('fs');
           const path = require('path');
 
-          const baseDir = this.baseDirectory || '/mnt/c/github/claudeplus';
+          const baseDir = this.baseDirectory || CLAUDEPLUS_ROOT;
           const pipelineStateDirs = [
             path.join(baseDir, 'proxy/pipeline-states'),
             path.join(baseDir, 'proxy/pipelines'),
@@ -3788,14 +3804,12 @@ Provide a coherent, synthesized response that combines all successful results an
         try {
           // Kill the process if it's still running
           if (pipeline.pid) {
-            const { exec } = require('child_process');
-            exec(`kill -9 ${pipeline.pid}`, (error) => {
-              if (error) {
-                console.log(`[PROXY] Process ${pipeline.pid} may have already terminated`);
-              } else {
-                console.log(`[PROXY] Killed process ${pipeline.pid} for pipeline ${message.pipelineId}`);
-              }
-            });
+            try {
+              process.kill(Number(pipeline.pid), 'SIGKILL');
+              console.log(`[PROXY] Killed process ${pipeline.pid} for pipeline ${message.pipelineId}`);
+            } catch (error) {
+              console.log(`[PROXY] Process ${pipeline.pid} may have already terminated`);
+            }
           }
           
           // Remove from active pipelines
@@ -4096,7 +4110,7 @@ Provide a coherent, synthesized response that combines all successful results an
         // Convert Windows paths to WSL paths if needed
         if (workingDir && workingDir.match(/^[A-Z]:\\/)) {
           const originalPath = workingDir;
-          workingDir = workingDir.replace(/^([A-Z]):\\/, '/mnt/$1/').replace(/\\/g, '/').toLowerCase();
+          workingDir = toLocalPath(workingDir);
           console.log(`[PROXY] Converted pipeline working directory: ${originalPath} -> ${workingDir}`);
         }
 
@@ -4358,7 +4372,7 @@ Common commands you should use:
 Answer the question directly and concisely.`;
 
         // Get working directory
-        const workingDir = '/mnt/c/github/claudeplus';
+        const workingDir = CLAUDEPLUS_ROOT;
 
         // Send to Claude with monitor context
         const response = await this.sendToClaude(monitorContext, ws);
@@ -5180,7 +5194,7 @@ Generate the complete pipeline system now:`;
           '--include-partial-messages',
           '-'
         ], {
-          cwd: workingDir,
+          cwd: toLocalPath(workingDir),
           stdio: ['pipe', 'pipe', 'pipe'],
           env: { ...cleanEnv, PWD: workingDir }
         });
@@ -5793,6 +5807,7 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
     try {
       const filePath = path.join(this.pipelinesDataDir, `${pipelineId}.json`);
       const dataToSave = {
+        platform: process.platform, // pids are only meaningful on the OS that saved them
         ...pipelineData,
         lastUpdated: new Date().toISOString()
       };
@@ -5870,7 +5885,7 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
       }
 
       // Also delete from proxy/pipeline-states directory
-      const baseDir = this.baseDirectory || '/mnt/c/github/claudeplus';
+      const baseDir = this.baseDirectory || CLAUDEPLUS_ROOT;
       const stateFilePath = path.join(baseDir, 'proxy/pipeline-states', `${pipelineId}.json`);
       if (fs.existsSync(stateFilePath)) {
         fs.unlinkSync(stateFilePath);
@@ -5905,19 +5920,20 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
         
         if (pipelineData && pipelineData.status === 'running') {
           // Verify the process is still running
-          const { exec } = require('child_process');
-          exec(`ps -p ${pipelineData.pid}`, (error) => {
-            if (error) {
-              // Process no longer running, mark as stopped
-              pipelineData.status = 'stopped';
-              this.savePipelineData(pipelineId, pipelineData);
-              console.log(`[PROXY] Pipeline ${pipelineId} marked as stopped (process no longer running)`);
-            } else {
-              // Process still running, add to active pipelines
-              this.activePipelines.set(pipelineId, pipelineData);
-              console.log(`[PROXY] Restored active pipeline: ${pipelineId}`);
-            }
-          });
+          let alive = false;
+          if (pipelineData.platform === process.platform) {
+            try { process.kill(Number(pipelineData.pid), 0); alive = true; } catch (e) {}
+          }
+          if (!alive) {
+            // Process no longer running, mark as stopped
+            pipelineData.status = 'stopped';
+            this.savePipelineData(pipelineId, pipelineData);
+            console.log(`[PROXY] Pipeline ${pipelineId} marked as stopped (process no longer running)`);
+          } else {
+            // Process still running, add to active pipelines
+            this.activePipelines.set(pipelineId, pipelineData);
+            console.log(`[PROXY] Restored active pipeline: ${pipelineId}`);
+          }
         }
       }
     } catch (error) {
@@ -6077,6 +6093,30 @@ Your job now: Review the pipeline output and provide a helpful, conversational r
   // Resolve the full path to the claude binary for reliable spawning
   resolveClaudePath() {
     const { execSync } = require('child_process');
+
+    if (process.env.CLAUDE_PATH && fs.existsSync(process.env.CLAUDE_PATH)) {
+      return process.env.CLAUDE_PATH;
+    }
+
+    if (IS_WINDOWS) {
+      // spawn() can't run .cmd shims without a shell, so resolve the real claude.exe.
+      let hits = [];
+      try {
+        hits = execSync('where claude', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+          .split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      } catch (e) {}
+      for (const hit of hits) {
+        if (/\.exe$/i.test(hit)) return hit;
+        const exe = path.join(path.dirname(hit), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+        if (fs.existsSync(exe)) return exe;
+      }
+      const home = process.env.USERPROFILE || '';
+      for (const p of [path.join(home, '.local', 'bin', 'claude.exe'), path.join(home, '.claude', 'local', 'claude.exe')]) {
+        if (fs.existsSync(p)) return p;
+      }
+      console.warn('[PROXY] Could not find claude.exe; set CLAUDE_PATH');
+      return 'claude.exe';
+    }
 
     // Try to find claude in PATH
     try {
@@ -6723,7 +6763,7 @@ Your commentary:`;
       const { execSync } = require('child_process');
 
       try {
-        execSync('git rev-parse --git-dir', { cwd: workingDir, stdio: 'pipe' });
+        execSync('git rev-parse --git-dir', { cwd: toLocalPath(workingDir), stdio: 'pipe' });
       } catch (err) {
         console.log(`[PROXY] [AUTO-COMMIT] Not a git repository: ${workingDir}`);
         return;
@@ -6732,7 +6772,7 @@ Your commentary:`;
       // Check if there are any changes
       let statusOutput;
       try {
-        statusOutput = execSync('git status --porcelain', { cwd: workingDir, encoding: 'utf8' });
+        statusOutput = execSync('git status --porcelain', { cwd: toLocalPath(workingDir), encoding: 'utf8' });
       } catch (err) {
         console.error(`[PROXY] [AUTO-COMMIT] Failed to check git status:`, err.message);
         return;
@@ -6766,7 +6806,7 @@ Your commentary:`;
 
       // Stage all modified files
       try {
-        execSync('git add -u', { cwd: workingDir, stdio: 'pipe' });
+        execSync('git add -u', { cwd: toLocalPath(workingDir), stdio: 'pipe' });
         console.log(`[PROXY] [AUTO-COMMIT] Staged modified files`);
       } catch (err) {
         console.error(`[PROXY] [AUTO-COMMIT] Failed to stage files:`, err.message);
@@ -6776,14 +6816,14 @@ Your commentary:`;
       // Create commit
       try {
         execSync(`git commit -m "${commitMessage.replace(/"/g, '\\"')}"`, {
-          cwd: workingDir,
+          cwd: toLocalPath(workingDir),
           stdio: 'pipe'
         });
         console.log(`[PROXY] [AUTO-COMMIT] ✅ Commit created successfully`);
 
         // Get the commit hash
         const commitHash = execSync('git rev-parse --short HEAD', {
-          cwd: workingDir,
+          cwd: toLocalPath(workingDir),
           encoding: 'utf8'
         }).trim();
         console.log(`[PROXY] [AUTO-COMMIT] Commit hash: ${commitHash}`);
@@ -7118,7 +7158,7 @@ Your commentary:`;
         '-p', agentPrompt,
         '-'
       ], {
-        cwd: workingDir,
+        cwd: toLocalPath(workingDir),
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...cleanEnv, PWD: workingDir }
       });
@@ -8507,7 +8547,7 @@ Your commentary:`;
         '--include-partial-messages',
         '-'  // Read from stdin
       ], {
-        cwd: workingDir,
+        cwd: toLocalPath(workingDir),
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
           ...cleanEnv,
